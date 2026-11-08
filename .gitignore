@@ -16,3 +16,6 @@ crates/wasm/pkg/
 
 # Obsidian
 data.json
+
+# AI agents
+.claude

@@ -22,6 +22,11 @@
     border-left: 4px solid rgb(var(--callout-color));
     background-color: rgba(var(--callout-color), 0.08);
     overflow: hidden;
+    /* Inside .cm-line, live-preview wrapping preserves whitespace, so the
+       newline text nodes MarkdownRenderer injects become line boxes. */
+    white-space: normal;
+    overflow-wrap: normal;
+    word-break: normal;
 }
 
 .annotation-callout-title {
@@ -70,6 +75,15 @@
 }
 
 .annotation-callout-content p:last-child {
+    margin-bottom: 0;
+}
+
+.annotation-callout-content ul,
+.annotation-callout-content ol {
+    margin: 0 0 4px;
+}
+
+.annotation-callout-content :is(ul, ol):last-child {
     margin-bottom: 0;
 }
 
@@ -200,6 +214,15 @@
 }
 
 .annotation-panel-entry-body p:last-child {
+    margin-bottom: 0;
+}
+
+.annotation-panel-entry-body ul,
+.annotation-panel-entry-body ol {
+    margin: 0 0 2px;
+}
+
+.annotation-panel-entry-body :is(ul, ol):last-child {
     margin-bottom: 0;
 }
 
