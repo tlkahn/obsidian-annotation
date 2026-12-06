@@ -738,6 +738,20 @@ fn to_utf16_range(content: &str, byte_start: usize, byte_len: usize) -> (usize, 
 mod tests {
     use super::*;
 
+    /// UTF-16 offset of the last occurrence of `needle`, i.e. the offset shape
+    /// `resolve_scope_range` expects. `str::rfind` returns bytes, which only
+    /// agrees on ASCII content.
+    fn utf16_pos_of_last(content: &str, needle: &str) -> usize {
+        utf16_len(&content[..content.rfind(needle).unwrap()])
+    }
+
+    #[test]
+    fn utf16_pos_of_last_matches_resolver_offsets() {
+        let content = "写我金庭馆，解驾玄都房。\n\n<!--- app\n\\p\n---\n「写我金庭馆」\n--->\n\n<!--- cf\n^\"写我金庭馆\"\n--->";
+        assert_eq!(utf16_pos_of_last(content, "<!---"), 45);
+        assert_ne!(content.rfind("<!---").unwrap(), 45); // byte != UTF-16 here
+    }
+
     // ── Words scope ──
 
     #[test]
@@ -999,7 +1013,7 @@ mod tests {
     #[test]
     fn anchor_issue_16_cjk_block_repro() {
         let content = "写我金庭馆，解驾玄都房。\n\n<!--- app\n\\p\n---\n「写我金庭馆」\n--->\n\n<!--- cf\n^\"写我金庭馆\"\n--->";
-        let char_start = content.rfind("<!---").unwrap();
+        let char_start = utf16_pos_of_last(content, "<!---");
         let result = resolve_scope_range(
             content, char_start, char_start,
             &Scope::Anchor("写我金庭馆".to_string()), "en", ResolutionMode::Backward,
@@ -1008,9 +1022,20 @@ mod tests {
     }
 
     #[test]
+    fn anchor_backward_search_stops_at_hovered_annotation_cjk() {
+        let content = "写我金庭馆，解驾玄都房。\n\n<!--- cf ^\"玄都\" --->\n\n玄都再现。";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("玄都".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((8, 10))); // the first-line occurrence, before the hovered comment
+    }
+
+    #[test]
     fn anchor_with_leading_whitespace_does_not_straddle_comment() {
         let content = "x<!--- n | 注 --->  bar.\n\n<!--- cf ^\"   bar\" --->";
-        let char_start = content.rfind("<!---").unwrap();
+        let char_start = utf16_pos_of_last(content, "<!---");
         let result = resolve_scope_range(
             content, char_start, char_start,
             &Scope::Anchor("   bar".to_string()), "en", ResolutionMode::Backward,
