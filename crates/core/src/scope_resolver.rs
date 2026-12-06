@@ -701,16 +701,37 @@ fn resolve_section(content: &str, char_start: usize) -> Option<(usize, usize)> {
 }
 
 /// Resolve `Anchor("text")` scope: find the anchor text before the annotation.
+///
+/// The search skips annotation comments (#16): an annotation that quotes the
+/// anchor in its own header or body is not what the reader pointed at, so the
+/// document is searched in gaps between comments, latest gap first. Comment
+/// spans come from `scanner::comment_byte_ranges()` so this agrees with
+/// `blank_comments()` on what counts as an annotation.
 fn resolve_anchor(content: &str, char_start: usize, anchor: &str) -> Option<(usize, usize)> {
+    if anchor.is_empty() {
+        return None;
+    }
     let byte_start = utf16_to_byte(content, char_start);
-    let text_before = &content[..byte_start];
+    let comments = crate::scanner::comment_byte_ranges(content);
 
-    // Find the last occurrence of the anchor text before the annotation
-    let pos = text_before.rfind(anchor)?;
-    let scope_start_utf16 = utf16_len(&content[..pos]);
-    let scope_end_utf16 = utf16_len(&content[..pos + anchor.len()]);
+    let mut seg_end = byte_start;
+    for &(c_start, c_end) in comments.iter().rev().filter(|(s, _)| *s < byte_start) {
+        let seg_start = c_end.min(seg_end);
+        if let Some(rel) = content[seg_start..seg_end].rfind(anchor) {
+            return Some(to_utf16_range(content, seg_start + rel, anchor.len()));
+        }
+        seg_end = c_start;
+    }
+    let pos = content[..seg_end].rfind(anchor)?;
+    Some(to_utf16_range(content, pos, anchor.len()))
+}
 
-    Some((scope_start_utf16, scope_end_utf16))
+/// Convert a byte range to UTF-16 offsets.
+fn to_utf16_range(content: &str, byte_start: usize, byte_len: usize) -> (usize, usize) {
+    (
+        utf16_len(&content[..byte_start]),
+        utf16_len(&content[..byte_start + byte_len]),
+    )
 }
 
 #[cfg(test)]
@@ -940,6 +961,82 @@ mod tests {
             &Scope::Anchor("anuttara".to_string()), "en", ResolutionMode::Backward,
         );
         assert_eq!(result, Some((9, 17))); // "anuttara" at offset 9..17
+    }
+
+    #[test]
+    fn anchor_skips_match_inside_earlier_annotation_body() {
+        let content = "alpha beta gamma.\n\n<!--- n | quoting beta here --->\n\n<!--- cf ^\"beta\" | x --->";
+        let char_start = content.rfind("<!---").unwrap();
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((6, 10))); // "beta" in the prose, not the earlier body
+    }
+
+    #[test]
+    fn anchor_skips_same_anchor_in_earlier_annotation_header() {
+        let content = "alpha beta gamma.\n\n<!--- app ^\"beta\" | quoting x --->\n\n<!--- cf ^\"beta\" --->";
+        let char_start = content.rfind("<!---").unwrap();
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((6, 10))); // prose "beta", not the earlier header
+    }
+
+    #[test]
+    fn anchor_only_inside_annotations_returns_none() {
+        let content = "alpha gamma.\n\n<!--- n | beta here --->\n\n<!--- cf ^\"beta\" --->";
+        let char_start = content.rfind("<!---").unwrap();
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, None); // no highlight beats a wrong one
+    }
+
+    #[test]
+    fn anchor_issue_16_cjk_block_repro() {
+        let content = "写我金庭馆，解驾玄都房。\n\n<!--- app\n\\p\n---\n「写我金庭馆」\n--->\n\n<!--- cf\n^\"写我金庭馆\"\n--->";
+        let char_start = content.rfind("<!---").unwrap();
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("写我金庭馆".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((0, 5))); // the verse line, not the app body
+    }
+
+    #[test]
+    fn anchor_with_leading_whitespace_does_not_straddle_comment() {
+        let content = "x<!--- n | 注 --->  bar.\n\n<!--- cf ^\"   bar\" --->";
+        let char_start = content.rfind("<!---").unwrap();
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("   bar".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, None); // the comment opener is not blanked into spaces
+    }
+
+    #[test]
+    fn anchor_matches_inside_fenced_code_and_standard_comments() {
+        // A `<!---` inside a fence is not an annotation, so the text stays searchable.
+        let fenced = "```\n<!--- x ---> beta in fence\n```\n\n<!--- cf ^\"beta\" --->";
+        let char_start = fenced.rfind("<!---").unwrap();
+        let expected = fenced.find("beta").unwrap();
+        assert_eq!(
+            resolve_scope_range(fenced, char_start, char_start, &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward),
+            Some((expected, expected + 4)),
+        );
+
+        // Standard `<!-- -->` comments are not annotations either.
+        let standard = "<!-- beta in a standard comment -->\n\n<!--- cf ^\"beta\" --->";
+        let char_start = standard.rfind("<!---").unwrap();
+        let expected = standard.find("beta").unwrap();
+        assert_eq!(
+            resolve_scope_range(standard, char_start, char_start, &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward),
+            Some((expected, expected + 4)),
+        );
     }
 
     #[test]

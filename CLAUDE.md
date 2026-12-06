@@ -22,7 +22,7 @@ install.sh           Build + install to Obsidian vault
 - **Scope resolution**: `resolve_scope_range(content, char_start, char_end, scope, lang, mode)` - graceful clamp to document boundaries; modes `backward` (default) and `bidirectional` (symmetric scopes extend both ways by the same count)
 - **Two display modes** for compact annotations: pill (inline colored chip) or footnote (superscript marker + side panel)
 - **Block annotations** always render as foldable callouts
-- **Scope hover highlight**: hovering a pill/marker highlights the scoped text (N words/sentences/paragraphs/pages backward, heading section, whole document, anchor match, or asymmetric before/after ranges); ranges over 2000 chars use a fainter tint (`.annotation-scope-highlight-large`)
+- **Scope hover highlight**: hovering a pill/marker highlights the scoped text (N words/sentences/paragraphs/pages backward, heading section, whole document, anchor match, or asymmetric before/after ranges); the anchor search skips text inside other annotations, sharing one source of truth with `blank_comments()` via `scanner::comment_byte_ranges()`; ranges over 2000 chars use a fainter tint (`.annotation-scope-highlight-large`)
 - **ID surfacing**: pills show `[id]` as a tooltip; callout headers and side-panel entries show a faint monospace `[id]` badge
 - **ESC to exit edit mode**: pressing ESC when cursor is inside an annotation moves cursor out, re-rendering the widget
 - **Standard `<!-- -->` comments are the opt-out**: only `<!--- --->` renders as an annotation
