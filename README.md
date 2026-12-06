@@ -110,7 +110,7 @@ Scope indicates how much surrounding text the annotation applies to.
 | `\f` / `\ff` / `\f__` | 1 / 2 / 2 pages (pages are separated by form-feed characters) |
 | `\h` | Current markdown section (nearest heading to the next heading of equal or higher level) |
 | `\d` | Entire document |
-| `^"text"` | Anchored to specific text (searches backward) |
+| `^"text"` | Anchored to specific text (searches backward, skipping text inside other annotations) |
 | `3_1` | Asymmetric words: 3 before, 1 after |
 | `2\s1` / `3\p1` / `2\f0` | Asymmetric sentences / paragraphs / pages (N before, M after, single digits) |
 

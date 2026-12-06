@@ -230,7 +230,7 @@ Hovering over a PillWidget or MarkerWidget highlights the text the annotation's 
   - `Adjacency` (default): extract current paragraph before annotation, split with `sentenza::split_sentences(text, lang)`, take last sentence, locate via `rfind` in original text
   - `Paragraph(n)`: find N double-newline (`\n\n`) boundaries before annotation
   - `Page(n)`: find N form-feed (`\x0C`) boundaries before annotation
-  - `Anchor("text")`: `rfind` the anchor string before annotation
+  - `Anchor("text")`: search the anchor string in the document gaps between annotation comments before the annotation (latest gap first), using `scanner::comment_byte_ranges()` so the spans match what `blank_comments()` treats as annotations; a standard `<!-- -->` comment, a `<!---` inside a fenced block, or an unterminated `<!---` stays searchable, and an anchor found only inside annotations resolves to `None` (#16)
 - UTF-16/byte offset conversion via `utf16_to_byte()` helper; reuses `scanner::utf16_len()` for byte-to-UTF-16
 
 **WASM export** (`crates/wasm/src/lib.rs`):

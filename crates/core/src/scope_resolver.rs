@@ -701,21 +701,63 @@ fn resolve_section(content: &str, char_start: usize) -> Option<(usize, usize)> {
 }
 
 /// Resolve `Anchor("text")` scope: find the anchor text before the annotation.
+///
+/// The search skips annotation comments (#16): an annotation that quotes the
+/// anchor in its own header or body is not what the reader pointed at, so the
+/// document is searched in gaps between comments, latest gap first. Comment
+/// spans come from `scanner::comment_byte_ranges()` so this agrees with
+/// `blank_comments()` on what counts as an annotation.
 fn resolve_anchor(content: &str, char_start: usize, anchor: &str) -> Option<(usize, usize)> {
+    if anchor.is_empty() {
+        return None;
+    }
     let byte_start = utf16_to_byte(content, char_start);
-    let text_before = &content[..byte_start];
+    let comments = crate::scanner::comment_byte_ranges(content);
 
-    // Find the last occurrence of the anchor text before the annotation
-    let pos = text_before.rfind(anchor)?;
-    let scope_start_utf16 = utf16_len(&content[..pos]);
-    let scope_end_utf16 = utf16_len(&content[..pos + anchor.len()]);
+    let mut seg_end = byte_start;
+    for &(c_start, c_end) in comments.iter().rev().filter(|(s, _)| *s < byte_start) {
+        let seg_start = c_end.min(seg_end);
+        if let Some(rel) = content[seg_start..seg_end].rfind(anchor) {
+            return Some(to_utf16_range(content, seg_start + rel, anchor.len()));
+        }
+        seg_end = c_start;
+    }
+    let pos = content[..seg_end].rfind(anchor)?;
+    Some(to_utf16_range(content, pos, anchor.len()))
+}
 
-    Some((scope_start_utf16, scope_end_utf16))
+/// Convert a byte range to UTF-16 offsets.
+fn to_utf16_range(content: &str, byte_start: usize, byte_len: usize) -> (usize, usize) {
+    (
+        utf16_len(&content[..byte_start]),
+        utf16_len(&content[..byte_start + byte_len]),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UTF-16 offset of the first occurrence of `needle`, i.e. the offset shape
+    /// `resolve_scope_range` expects. `str::find` returns bytes, which only
+    /// agrees on ASCII content.
+    fn utf16_pos_of(content: &str, needle: &str) -> usize {
+        utf16_len(&content[..content.find(needle).unwrap()])
+    }
+
+    /// UTF-16 offset of the last occurrence of `needle`, i.e. the offset shape
+    /// `resolve_scope_range` expects. `str::rfind` returns bytes, which only
+    /// agrees on ASCII content.
+    fn utf16_pos_of_last(content: &str, needle: &str) -> usize {
+        utf16_len(&content[..content.rfind(needle).unwrap()])
+    }
+
+    #[test]
+    fn utf16_pos_of_last_matches_resolver_offsets() {
+        let content = "写我金庭馆，解驾玄都房。\n\n<!--- app\n\\p\n---\n「写我金庭馆」\n--->\n\n<!--- cf\n^\"写我金庭馆\"\n--->";
+        assert_eq!(utf16_pos_of_last(content, "<!---"), 45);
+        assert_ne!(content.rfind("<!---").unwrap(), 45); // byte != UTF-16 here
+    }
 
     // ── Words scope ──
 
@@ -906,15 +948,15 @@ mod tests {
         // empty current page, so \f falls through to page 1 — mirroring the
         // paragraph behavior the spec's 2\p1 example relies on.
         let content = "One.\x0C<!--- n: \\f | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Page(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Page(1), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, 4))); // "One."
     }
 
     #[test]
     fn page_forward_just_before_form_feed_falls_through_to_next() {
         let content = "One.<!--- n: 0\\f1 | x --->\x0CTwo.\x0CThree.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\f1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymPage(0, 1), "en", ResolutionMode::Backward);
         let start = content.find("Two.").unwrap();
@@ -924,8 +966,8 @@ mod tests {
     #[test]
     fn paragraph_annotation_own_paragraph_falls_through_to_previous() {
         let content = "Para A.\n\n<!--- n: \\p | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Paragraph(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Paragraph(1), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, 7))); // "Para A."
     }
 
@@ -940,6 +982,93 @@ mod tests {
             &Scope::Anchor("anuttara".to_string()), "en", ResolutionMode::Backward,
         );
         assert_eq!(result, Some((9, 17))); // "anuttara" at offset 9..17
+    }
+
+    #[test]
+    fn anchor_skips_match_inside_earlier_annotation_body() {
+        let content = "alpha beta gamma.\n\n<!--- n | quoting beta here --->\n\n<!--- cf ^\"beta\" | x --->";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((6, 10))); // "beta" in the prose, not the earlier body
+    }
+
+    #[test]
+    fn anchor_skips_same_anchor_in_earlier_annotation_header() {
+        let content = "alpha beta gamma.\n\n<!--- app ^\"beta\" | quoting x --->\n\n<!--- cf ^\"beta\" --->";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((6, 10))); // prose "beta", not the earlier header
+    }
+
+    #[test]
+    fn anchor_only_inside_annotations_returns_none() {
+        let content = "alpha gamma.\n\n<!--- n | beta here --->\n\n<!--- cf ^\"beta\" --->";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, None); // no highlight beats a wrong one
+    }
+
+    #[test]
+    fn anchor_issue_16_cjk_block_repro() {
+        let content = "写我金庭馆，解驾玄都房。\n\n<!--- app\n\\p\n---\n「写我金庭馆」\n--->\n\n<!--- cf\n^\"写我金庭馆\"\n--->";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("写我金庭馆".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((0, 5))); // the verse line, not the app body
+    }
+
+    #[test]
+    fn anchor_backward_search_stops_at_hovered_annotation_cjk() {
+        let content = "写我金庭馆，解驾玄都房。\n\n<!--- cf ^\"玄都\" --->\n\n玄都再现。";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("玄都".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, Some((8, 10))); // the first-line occurrence, before the hovered comment
+    }
+
+    #[test]
+    fn anchor_with_leading_whitespace_does_not_straddle_comment() {
+        let content = "x<!--- n | 注 --->  bar.\n\n<!--- cf ^\"   bar\" --->";
+        let char_start = utf16_pos_of_last(content, "<!---");
+        let result = resolve_scope_range(
+            content, char_start, char_start,
+            &Scope::Anchor("   bar".to_string()), "en", ResolutionMode::Backward,
+        );
+        assert_eq!(result, None); // the comment opener is not blanked into spaces
+    }
+
+    #[test]
+    fn anchor_matches_inside_fenced_code_and_standard_comments() {
+        // A `<!---` inside a fence is not an annotation, so the text stays searchable.
+        let fenced = "```\n<!--- x ---> beta in fence\n```\n\n<!--- cf ^\"beta\" --->";
+        let char_start = utf16_pos_of_last(fenced, "<!---");
+        let expected = fenced.find("beta").unwrap();
+        assert_eq!(
+            resolve_scope_range(fenced, char_start, char_start, &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward),
+            Some((expected, expected + 4)),
+        );
+
+        // Standard `<!-- -->` comments are not annotations either.
+        let standard = "<!-- beta in a standard comment -->\n\n<!--- cf ^\"beta\" --->";
+        let char_start = utf16_pos_of_last(standard, "<!---");
+        let expected = standard.find("beta").unwrap();
+        assert_eq!(
+            resolve_scope_range(standard, char_start, char_start, &Scope::Anchor("beta".to_string()), "en", ResolutionMode::Backward),
+            Some((expected, expected + 4)),
+        );
     }
 
     #[test]
@@ -958,7 +1087,7 @@ mod tests {
     #[test]
     fn document_whole_file() {
         let content = "First paragraph.\n\nSecond paragraph.<!--- n: \\d | note --->\n\nThird.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let result = resolve_scope_range(content, ann, ann + 22, &Scope::Document, "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, content.len())));
     }
@@ -977,7 +1106,7 @@ mod tests {
     #[test]
     fn section_basic() {
         let content = "## Methods\n\nSome methodology text here.\n\n<!--- n: \\h | note --->\n\n## Results\n\nMore.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | note --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
         // From the start of "## Methods" up to (trimmed) just before "## Results"
@@ -987,7 +1116,7 @@ mod tests {
     #[test]
     fn section_nearest_subheading() {
         let content = "## Methods\n\n### Detail\n\nDetail text.<!--- n: \\h | x --->\n\n## Results";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | x --->".len();
         let start = content.find("### Detail").unwrap();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
@@ -997,7 +1126,7 @@ mod tests {
     #[test]
     fn section_spans_lower_level_headings() {
         let content = "# Top\n\nIntro.<!--- n: \\h | x --->\n\n## Sub\n\nSub text.\n\n# Next";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
         // Section of "# Top" runs through "## Sub" (lower level) up to "# Next"
@@ -1008,7 +1137,7 @@ mod tests {
     #[test]
     fn section_no_preceding_heading_clamps_to_doc_start() {
         let content = "Preamble text.<!--- n: \\h | x --->\n\n# First\n\nBody.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, ann_end)));
@@ -1017,7 +1146,7 @@ mod tests {
     #[test]
     fn section_extends_to_eof() {
         let content = "## Last\n\nFinal text.<!--- n: \\h | x --->\n";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, ann_end)));
@@ -1026,7 +1155,7 @@ mod tests {
     #[test]
     fn section_ignores_heading_in_code_fence() {
         let content = "## Real\n\ntext<!--- n: \\h | x --->\n\n```\n# fenced\n```\n\n## Next";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
         // Section ends just before "## Next" (trimmed), running through the fence
@@ -1038,7 +1167,7 @@ mod tests {
     fn section_ignores_indented_code_hash_line() {
         // 4-space-indented lines are code, not ATX headings (CommonMark)
         let content = "## Real\n\ntext<!--- n: \\h | x --->\n\n    # indented code comment\n\nmore text\n\n## Next";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: \\h | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Section, "en", ResolutionMode::Backward);
         let expected_end = content.rfind("\n\n## Next").unwrap();
@@ -1068,7 +1197,7 @@ mod tests {
     #[test]
     fn forward_sentence_at_paragraph_end_contributes_nothing() {
         let content = "A one. <!--- n: 0\\s1 | x --->\n\nNext para sentence.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\s1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(0, 1), "en", ResolutionMode::Backward);
         assert_eq!(result, None);
@@ -1077,7 +1206,7 @@ mod tests {
     #[test]
     fn asym_sentence_at_paragraph_end_backward_only() {
         let content = "A one. <!--- n: 1\\s1 | x --->\n\nNext para sentence.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 1\\s1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(1, 1), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, 6))); // "A one." — forward side empty
@@ -1088,15 +1217,15 @@ mod tests {
     #[test]
     fn duplicate_sentences_backward() {
         let content = "Stop now. Stop now.<!--- n: \\ss | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(2), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(2), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, 19))); // both occurrences, not a re-match of the first
     }
 
     #[test]
     fn duplicate_sentences_forward() {
         let content = "Intro. <!--- n: 0\\s2 | x ---> Stop now. Stop now.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\s2 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(0, 2), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((30, 49)));
@@ -1106,8 +1235,8 @@ mod tests {
     fn duplicate_sentence_backward_single() {
         // \s over a paragraph whose last sentence duplicates an earlier one
         let content = "Stop now. Middle bit. Stop now.<!--- n: \\s | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((22, 31))); // the second "Stop now.", not the first
     }
 
@@ -1143,7 +1272,7 @@ mod tests {
     #[test]
     fn bidirectional_paragraph() {
         let content = "Para A.\n\nPara B.\n\n<!--- x --->\n\nPara C.\n\nPara D.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- x --->".len();
         let bidi = resolve_scope_range(content, ann, ann_end, &Scope::Paragraph(1), "en", ResolutionMode::Bidirectional);
         let b_start = content.find("Para B.").unwrap();
@@ -1154,7 +1283,7 @@ mod tests {
     #[test]
     fn bidirectional_sentence() {
         let content = "First one. Second two. <!--- x ---> Third three. Fourth four.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- x --->".len();
         let bidi = resolve_scope_range(content, ann, ann_end, &Scope::Sentence(1), "en", ResolutionMode::Bidirectional);
         let asym = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(1, 1), "en", ResolutionMode::Backward);
@@ -1167,7 +1296,7 @@ mod tests {
     #[test]
     fn bidirectional_page() {
         let content = "One.\x0CTwo.<!--- x ---> more.\x0CThree.\x0CFour.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- x --->".len();
         let bidi = resolve_scope_range(content, ann, ann_end, &Scope::Page(1), "en", ResolutionMode::Bidirectional);
         // backward: "Two." on the current page; forward: " more." to the next form feed
@@ -1179,7 +1308,7 @@ mod tests {
     #[test]
     fn asym_page_forward_clamps_to_eof() {
         let content = "One.\x0CTwo.<!--- n: 0\\f9 | x ---> rest of page.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\f9 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymPage(0, 9), "en", ResolutionMode::Backward);
         let start = content.find("rest of page.").unwrap();
@@ -1190,7 +1319,7 @@ mod tests {
     fn asym_words_backward_clamps_to_doc_start() {
         // 2 words available, 9 requested — clamp to document start
         let content = "alpha beta <!--- n: 9_1 | x ---> gamma";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 9_1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymWords(9, 1), "en", ResolutionMode::Backward);
         let fwd_end = content.find("gamma").unwrap() + "gamma".len();
@@ -1266,7 +1395,7 @@ mod tests {
     fn asym_paragraph_spec_example() {
         // Spec: `2\p1` targets A and B above, plus one paragraph below
         let content = "Paragraph A.\n\nParagraph B.\n\n<!--- n: 2\\p1 | x --->\n\nParagraph C.\n\nParagraph D.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 2\\p1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymParagraph(2, 1), "en", ResolutionMode::Backward);
         let c_end = content.find("Paragraph C.").unwrap() + "Paragraph C.".len();
@@ -1276,7 +1405,7 @@ mod tests {
     #[test]
     fn asym_paragraph_forward_only() {
         let content = "Paragraph A.\n\n<!--- n: 0\\p2 | x --->\n\nParagraph C.\n\nParagraph D.\n\nParagraph E.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\p2 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymParagraph(0, 2), "en", ResolutionMode::Backward);
         let c_start = content.find("Paragraph C.").unwrap();
@@ -1287,7 +1416,7 @@ mod tests {
     #[test]
     fn asym_paragraph_backward_only() {
         let content = "Paragraph A.\n\nParagraph B.\n\n<!--- n: 2\\p0 | x --->\n\nParagraph C.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 2\\p0 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymParagraph(2, 0), "en", ResolutionMode::Backward);
         let b_end = content.find("Paragraph B.").unwrap() + "Paragraph B.".len();
@@ -1297,7 +1426,7 @@ mod tests {
     #[test]
     fn asym_paragraph_forward_clamps_to_eof() {
         let content = "A.\n\n<!--- n: 0\\p9 | x --->\n\nOnly one after.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\p9 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymParagraph(0, 9), "en", ResolutionMode::Backward);
         let start = content.find("Only one after.").unwrap();
@@ -1308,7 +1437,7 @@ mod tests {
     fn asym_paragraph_mid_paragraph_forward_rest() {
         // Annotation mid-paragraph: forward 1 = rest of the current paragraph
         let content = "Before text <!--- n: 0\\p1 | x ---> rest of paragraph.\n\nNext para.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\p1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymParagraph(0, 1), "en", ResolutionMode::Backward);
         let start = content.find("rest of").unwrap();
@@ -1355,7 +1484,7 @@ mod tests {
     #[test]
     fn asym_sentence_before_and_after() {
         let content = "First one. Second two. <!--- n: 1\\s1 | x ---> Third three. Fourth four.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 1\\s1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(1, 1), "en", ResolutionMode::Backward);
         let back_start = content.find("Second two.").unwrap();
@@ -1367,7 +1496,7 @@ mod tests {
     fn asym_sentence_spec_forward_only() {
         // Spec: `0\s2` — 0 sentences before, 2 after (forward only)
         let content = "First one. Second two. <!--- n: 0\\s2 | x ---> Third three. Fourth four.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\s2 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(0, 2), "en", ResolutionMode::Backward);
         let start = content.find("Third three.").unwrap();
@@ -1377,7 +1506,7 @@ mod tests {
     #[test]
     fn asym_sentence_forward_clamps_to_paragraph() {
         let content = "A one. <!--- n: 0\\s5 | x ---> B two. C three.\n\nNew paragraph sentence.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\s5 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(0, 5), "en", ResolutionMode::Backward);
         let start = content.find("B two.").unwrap();
@@ -1389,7 +1518,7 @@ mod tests {
     fn asym_sentence_forward_double_spaces() {
         // The sentenza whitespace pitfall applies to forward resolution too
         let content = "Intro. <!--- n: 0\\s1 | x ---> Forward  has  double  spaces. Tail.";
-        let ann = content.find("<!---").unwrap();
+        let ann = utf16_pos_of(content, "<!---");
         let ann_end = ann + "<!--- n: 0\\s1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(0, 1), "en", ResolutionMode::Backward);
         let start = content.find("Forward").unwrap();
@@ -1404,8 +1533,8 @@ mod tests {
         // Double spaces (common in LaTeX paste) caused find() to fail because sentenza
         // collapses \s{2,} to a single space during preprocessing.
         let content = "Maximum depth  $d = 5$  and composition.<!-- n: | note -->";
-        let ann_start = content.find("<!--").unwrap();
-        let result = resolve_scope_range(content, ann_start, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann_start = utf16_pos_of(content, "<!--");
+        let result = resolve_scope_range(content, ann_start, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         assert!(result.is_some(), "scope should resolve despite double spaces");
         let (start, end) = result.unwrap();
         assert_eq!(start, 0);
@@ -1415,8 +1544,8 @@ mod tests {
     #[test]
     fn sentence_double_spaces_multi_sentence() {
         let content = "First sentence. Second  has  double  spaces.<!-- n: | note -->";
-        let ann_start = content.find("<!--").unwrap();
-        let result = resolve_scope_range(content, ann_start, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann_start = utf16_pos_of(content, "<!--");
+        let result = resolve_scope_range(content, ann_start, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         assert!(result.is_some());
         let (start, end) = result.unwrap();
         // Should highlight only the second sentence (with its original double spaces)
@@ -1433,7 +1562,7 @@ mod tests {
         // so the sentence containing it could not be located and the whole
         // paragraph failed to resolve.
         let content = "Some text here. Final sentence. <!--- n | first note --->\n\n<!--- n | second note --->\n\nNext paragraph.";
-        let ann = content.rfind("<!--- n | second note --->").unwrap();
+        let ann = utf16_pos_of_last(content, "<!--- n | second note --->");
         let ann_end = ann + "<!--- n | second note --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Sentence(1), "en", ResolutionMode::Backward);
         let start = content.find("Final sentence.").unwrap();
@@ -1445,8 +1574,8 @@ mod tests {
         // A comment interrupting the target sentence is blanked away; the
         // resolved range still covers the interrupted sentence end to end.
         let content = "First one. Beta <!--- n | x ---> sentence continues here.<!--- target --->";
-        let ann = content.find("<!--- target --->").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!--- target --->");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         let start = content.find("Beta").unwrap();
         let end = content.find("here.").unwrap() + "here.".len();
         assert_eq!(result, Some((start, end)));
@@ -1458,8 +1587,8 @@ mod tests {
         // the dash-aware matcher locates the sentence anyway, so Sentence(2)
         // covers both sentences instead of degrading to one.
         let content = "Wait -- what. Good sentence.<!--- n | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(2), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(2), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, ann)));
     }
 
@@ -1469,8 +1598,8 @@ mod tests {
         // but the dash-aware matcher locates their sentence anyway (needle
         // "<!—" matches haystack "<!--"), so resolution still succeeds.
         let content = "Early <!-- plain comment --> words. Clean final sentence.<!--- n | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         let start = content.find("Clean final sentence.").unwrap();
         assert_eq!(result, Some((start, start + "Clean final sentence.".len())));
     }
@@ -1480,8 +1609,8 @@ mod tests {
         // The dash-run sentence is itself the resolution target: it must be
         // highlighted, not silently skipped in favor of the sentence before it.
         let content = "Good sentence. Wait -- what.<!--- n | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         let start = content.find("Wait").unwrap();
         assert_eq!(result, Some((start, ann)));
     }
@@ -1491,8 +1620,8 @@ mod tests {
         // If the dash sentence were skipped, the cursor would not advance and
         // the duplicated "Go home." would re-match its first occurrence.
         let content = "Stop -- Go home. Go home.<!--- n | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         let start = content.rfind("Go home.").unwrap();
         assert_eq!(result, Some((start, ann)));
     }
@@ -1504,8 +1633,8 @@ mod tests {
         // (no highlight) instead of walking past the near prose paragraph
         // and highlighting the far one.
         let content = "Far away prose.\n\n»Nahe« Zitat hier.<!--- n | x --->";
-        let ann = content.find("<!---").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "de", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!---");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "de", ResolutionMode::Backward);
         assert_eq!(result, None);
     }
 
@@ -1515,8 +1644,8 @@ mod tests {
         // annotation comment (blanks to whitespace); backward resolution must
         // walk past it to the nearest paragraph with locatable prose.
         let content = "Real prose sentence.\n\n<!--- n | first --->\n\n<!--- n | second --->";
-        let ann = content.rfind("<!--- n | second --->").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of_last(content, "<!--- n | second --->");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         assert_eq!(result, Some((0, "Real prose sentence.".len())));
     }
 
@@ -1527,8 +1656,8 @@ mod tests {
         // inside the comment body no longer masquerades as a paragraph
         // boundary.
         let content = "First sentence. <!--- note\n\nmore body --->  Second sentence.<!--- s | x --->";
-        let ann = content.find("<!--- s | x --->").unwrap();
-        let result = resolve_scope_range(content, ann, content.len(), &Scope::Sentence(1), "en", ResolutionMode::Backward);
+        let ann = utf16_pos_of(content, "<!--- s | x --->");
+        let result = resolve_scope_range(content, ann, utf16_len(content), &Scope::Sentence(1), "en", ResolutionMode::Backward);
         let start = content.find("Second sentence.").unwrap();
         assert_eq!(result, Some((start, start + "Second sentence.".len())));
     }
@@ -1539,7 +1668,7 @@ mod tests {
         // the mangled comment fuses into the forward sentence, which then
         // cannot be located. Blanking must apply forward too.
         let content = "Intro. <!--- n: 0\\s1 | x ---> <!--- other ---> Forward sentence here.";
-        let ann = content.find("<!--- n: 0\\s1 | x --->").unwrap();
+        let ann = utf16_pos_of(content, "<!--- n: 0\\s1 | x --->");
         let ann_end = ann + "<!--- n: 0\\s1 | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::AsymSentence(0, 1), "en", ResolutionMode::Backward);
         let start = content.find("Forward sentence here.").unwrap();
@@ -1551,7 +1680,7 @@ mod tests {
         // Bidirectional Sentence(1) is rewritten to AsymSentence(1,1) via
         // resolve_asym; a comment on the backward side must not break it.
         let content = "One here. <!--- n | earlier ---> Two here. <!--- n: \\s | x ---> Three here.";
-        let ann = content.find("<!--- n: \\s | x --->").unwrap();
+        let ann = utf16_pos_of(content, "<!--- n: \\s | x --->");
         let ann_end = ann + "<!--- n: \\s | x --->".len();
         let result = resolve_scope_range(content, ann, ann_end, &Scope::Sentence(1), "en", ResolutionMode::Bidirectional);
         let start = content.find("Two here.").unwrap();
